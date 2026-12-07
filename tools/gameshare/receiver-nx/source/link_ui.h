@@ -299,10 +299,23 @@ public:
     }
 
     /// Touch: returns true when the menu or its tab took it (so it is not a tap on the game).
-    bool HandleTouch(bool down, int x, int y) {
+    /// Whether a touch starting at (x, y) is this app's (the tab, or the menu) rather than the
+    /// game's. `game_area` is where the shared bottom screen is drawn, if it is.
+    bool OwnsTouch(int x, int y, const Rect* game_area) const {
+        if (open) {
+            return true;
+        }
         const Rect tab = TabRect();
-        // A generous zone round the tab: it has to be findable when it is hidden.
+        // A generous zone round the tab: it has to be findable when it is hidden. But not over
+        // the game's bottom screen (with both screens shown it reaches into it in several
+        // layouts): touches there were taken for the tab and never reached the game.
         const Rect zone{tab.x - 60, tab.y - 60, tab.w + 120, tab.h + 120};
+        return tab.Contains(x, y) ||
+               (zone.Contains(x, y) && (game_area == nullptr || !game_area->Contains(x, y)));
+    }
+
+    bool HandleTouch(bool down, int x, int y, const Rect* game_area = nullptr) {
+        const Rect tab = TabRect();
         if (!down) {
             const bool was_gesture = gesture;
             if (gesture && !open) {
@@ -325,7 +338,7 @@ public:
                 gesture = true;
                 return true;
             }
-            gesture = zone.Contains(x, y);
+            gesture = OwnsTouch(x, y, game_area);
         }
         last_x = x;
         last_y = y;

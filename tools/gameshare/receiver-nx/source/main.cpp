@@ -528,6 +528,11 @@ int main(int, char**) {
         const int yes = 1;
         setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
         fcntl(sock, F_SETFL, fcntl(sock, F_GETFL, 0) | O_NONBLOCK);
+        // Room for a few frames: this loop can wait a whole display frame (and a decode) between
+        // two reads, and with the default buffer the pieces arriving meanwhile overflowed it,
+        // the frame was lost and the host lowered the quality. (Refused harmlessly where capped.)
+        const int receive_buffer = 256 * 1024;
+        setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
     }
 
     sockaddr_in host{};
@@ -550,6 +555,16 @@ int main(int, char**) {
     bool amiibo_refused = false;
     u64 last_amiibo_poll_ns = 0;
     bool touch_was_ours = false;
+    // The touch screen's history, so a tap shorter than one pass of this loop is not missed
+    // (a pass can wait a display frame), and the touch-downs counted for the host: with the
+    // count, a host that missed the datagram with the press still plays the tap.
+    u64 touch_sample = 0;
+    bool touch_primed = false;
+    bool sample_finger = false;
+    u8 touch_downs = 0;
+    u16 down_x = 0, down_y = 0;
+    bool last_touching = false;
+    u32 last_buttons = 0;
     u32 input_seq = 0;
     u64 last_hello_ns = 0;
     u64 last_input_ns = 0;
@@ -568,6 +583,7 @@ int main(int, char**) {
     std::vector<u8> jpeg;
     Picture picture;
     bool picture_dirty = false;
+    bool jpeg_pending = false;
     u8 recv_buffer[2048];
 
     while (appletMainLoop()) {
@@ -655,10 +671,38 @@ int main(int, char**) {
                 }
             }
 
-            // At most 125 times a second: one packet per pass of this loop (up to a
-            // thousand a second) floods a wireless link with tiny packets.
-            if (host_known && now - last_input_ns >= 8'000'000ULL) {
-                last_input_ns = now;
+            // The touch screen since the last pass, oldest first (the newest is the finger now).
+            static HidTouchScreenState touches[17];
+            const std::size_t samples = hidGetTouchScreenStates(touches, 17);
+            const bool finger = samples > 0 && touches[0].count > 0;
+            const int finger_x = finger ? static_cast<int>(touches[0].touches[0].x) : 0;
+            const int finger_y = finger ? static_cast<int>(touches[0].touches[0].y) : 0;
+            int missed_x = -1, missed_y = -1; // a tap begun and ended since the last pass
+            if (samples > 0) {
+                bool was = sample_finger;
+                for (std::size_t i = samples; touch_primed && i-- > 0;) {
+                    if (touches[i].sampling_number <= touch_sample) {
+                        continue;
+                    }
+                    const bool down = touches[i].count > 0;
+                    if (down && !was) {
+                        missed_x = static_cast<int>(touches[i].touches[0].x);
+                        missed_y = static_cast<int>(touches[i].touches[0].y);
+                    }
+                    was = down;
+                }
+                if (finger) {
+                    missed_x = missed_y = -1; // still down: sent as a touch below
+                }
+                touch_sample = touches[0].sampling_number;
+                sample_finger = finger;
+                touch_primed = true;
+            }
+
+            // At most 125 times a second while nothing changes: one packet per pass of this
+            // loop (up to a thousand a second) floods a wireless link with tiny packets. A
+            // press, a release or a touch goes at once, though.
+            if (host_known) {
                 u32 buttons = 0;
                 for (const ButtonMap& map : BUTTONS) {
                     if (!ui.IsOpen() && (held & map.pad)) {
@@ -679,60 +723,88 @@ int main(int, char**) {
                 }
                 u8 touching = 0;
                 u16 touch_x = 0, touch_y = 0;
-                HidTouchScreenState touch{};
-                const bool finger = hidGetTouchScreenStates(&touch, 1) != 0 && touch.count > 0;
-                const int finger_x = finger ? static_cast<int>(touch.touches[0].x) : 0;
-                const int finger_y = finger ? static_cast<int>(touch.touches[0].y) : 0;
-                // The tab and the menu get the touch first.
-                const bool ours = !console_active && ui.HandleTouch(finger, finger_x, finger_y);
-                touch_was_ours = finger ? (touch_was_ours || ours) : false;
                 Link::Rect bottom_rect{};
-                if (finger && !touch_was_ours && !ui.IsOpen() && picture.width != 0 &&
+                const bool has_bottom =
+                    picture.width != 0 &&
                     ui.BottomScreenRect(static_cast<int>(picture.width),
                                         static_cast<int>(picture.height), bottom_rect) &&
+                    bottom_rect.w > 0 && bottom_rect.h > 0;
+                // The tab and the menu get the touch first (but not over the game's screen).
+                const bool ours = !console_active &&
+                                  ui.HandleTouch(finger, finger_x, finger_y,
+                                                 has_bottom ? &bottom_rect : nullptr);
+                touch_was_ours = finger ? (touch_was_ours || ours) : false;
+                if (finger && !touch_was_ours && !ui.IsOpen() && has_bottom &&
                     bottom_rect.Contains(finger_x, finger_y)) {
                     touching = 1;
                     touch_x = static_cast<u16>((finger_x - bottom_rect.x) * 320 / bottom_rect.w);
                     touch_y = static_cast<u16>((finger_y - bottom_rect.y) * 240 / bottom_rect.h);
                 }
-
-                u8 packet[HEADER + 52];
-                std::memcpy(packet, MAGIC, sizeof(MAGIC));
-                packet[4] = PacketType::Input;
-                WriteU32(packet + HEADER, ++input_seq);
-                WriteU32(packet + HEADER + 4, buttons);
-                WriteU16(packet + HEADER + 8, static_cast<u16>(static_cast<s16>(stick.x)));
-                WriteU16(packet + HEADER + 10, static_cast<u16>(static_cast<s16>(stick.y)));
-                packet[HEADER + 12] = touching;
-                WriteU16(packet + HEADER + 13, touch_x);
-                WriteU16(packet + HEADER + 15, touch_y);
-                WriteU16(packet + HEADER + 17, static_cast<u16>(static_cast<s16>(right.x)));
-                WriteU16(packet + HEADER + 19, static_cast<u16>(static_cast<s16>(right.y)));
-                WriteU32(packet + HEADER + 21, ack_id);
-                HidSixAxisSensorState motion{};
-                const u32 style = padGetStyleSet(&pad);
-                bool has_motion = false;
-                if (style & HidNpadStyleTag_NpadHandheld) {
-                    has_motion = hidGetSixAxisSensorStates(sensors[0], &motion, 1) > 0;
-                } else if (style & HidNpadStyleTag_NpadFullKey) {
-                    has_motion = hidGetSixAxisSensorStates(sensors[1], &motion, 1) > 0;
-                } else if (style & HidNpadStyleTag_NpadJoyDual) {
-                    has_motion = hidGetSixAxisSensorStates(sensors[3], &motion, 1) > 0 ||
-                                 hidGetSixAxisSensorStates(sensors[2], &motion, 1) > 0;
+                bool missed_tap = false;
+                if (touching && !last_touching) {
+                    ++touch_downs;
+                    down_x = touch_x;
+                    down_y = touch_y;
+                } else if (!touching && missed_x >= 0 && !console_active && !ui.IsOpen() &&
+                           has_bottom && bottom_rect.Contains(missed_x, missed_y) &&
+                           !ui.OwnsTouch(missed_x, missed_y, &bottom_rect)) {
+                    // Pressed and released between two passes: never sent as a touch, so it
+                    // goes as a touch-down the host plays as a tap.
+                    missed_tap = true;
+                    ++touch_downs;
+                    down_x = static_cast<u16>((missed_x - bottom_rect.x) * 320 / bottom_rect.w);
+                    down_y = static_cast<u16>((missed_y - bottom_rect.y) * 240 / bottom_rect.h);
                 }
-                const float values[6] = {motion.acceleration.x,     motion.acceleration.y,
-                                         motion.acceleration.z,     motion.angular_velocity.x,
-                                         motion.angular_velocity.y, motion.angular_velocity.z};
-                packet[HEADER + 25] = has_motion ? 1 : 0;
-                std::memcpy(packet + HEADER + 26, values, sizeof(values));
-                // How many frames have arrived whole: the host sets the picture's quality
-                // by how that compares with what it sent.
-                WriteU16(packet + HEADER + 50, frames_whole);
-                if (usb_mode) {
-                    GameShareUsb::Send(packet, sizeof(packet));
-                } else {
-                    sendto(sock, packet, sizeof(packet), 0,
-                           reinterpret_cast<const sockaddr*>(&host), sizeof(host));
+                const bool changed = buttons != last_buttons || (touching != 0) != last_touching ||
+                                     missed_tap;
+                last_touching = touching != 0;
+                last_buttons = buttons;
+                if (changed || now - last_input_ns >= 8'000'000ULL) {
+                    last_input_ns = now;
+
+                    u8 packet[HEADER + 57];
+                    std::memcpy(packet, MAGIC, sizeof(MAGIC));
+                    packet[4] = PacketType::Input;
+                    WriteU32(packet + HEADER, ++input_seq);
+                    WriteU32(packet + HEADER + 4, buttons);
+                    WriteU16(packet + HEADER + 8, static_cast<u16>(static_cast<s16>(stick.x)));
+                    WriteU16(packet + HEADER + 10, static_cast<u16>(static_cast<s16>(stick.y)));
+                    packet[HEADER + 12] = touching;
+                    WriteU16(packet + HEADER + 13, touch_x);
+                    WriteU16(packet + HEADER + 15, touch_y);
+                    WriteU16(packet + HEADER + 17, static_cast<u16>(static_cast<s16>(right.x)));
+                    WriteU16(packet + HEADER + 19, static_cast<u16>(static_cast<s16>(right.y)));
+                    WriteU32(packet + HEADER + 21, ack_id);
+                    HidSixAxisSensorState motion{};
+                    const u32 style = padGetStyleSet(&pad);
+                    bool has_motion = false;
+                    if (style & HidNpadStyleTag_NpadHandheld) {
+                        has_motion = hidGetSixAxisSensorStates(sensors[0], &motion, 1) > 0;
+                    } else if (style & HidNpadStyleTag_NpadFullKey) {
+                        has_motion = hidGetSixAxisSensorStates(sensors[1], &motion, 1) > 0;
+                    } else if (style & HidNpadStyleTag_NpadJoyDual) {
+                        has_motion = hidGetSixAxisSensorStates(sensors[3], &motion, 1) > 0 ||
+                                     hidGetSixAxisSensorStates(sensors[2], &motion, 1) > 0;
+                    }
+                    const float values[6] = {motion.acceleration.x,     motion.acceleration.y,
+                                             motion.acceleration.z,     motion.angular_velocity.x,
+                                             motion.angular_velocity.y, motion.angular_velocity.z};
+                    packet[HEADER + 25] = has_motion ? 1 : 0;
+                    std::memcpy(packet + HEADER + 26, values, sizeof(values));
+                    // How many frames have arrived whole: the host sets the picture's quality
+                    // by how that compares with what it sent.
+                    WriteU16(packet + HEADER + 50, frames_whole);
+                    // Touch-downs so far and where the newest was (hosts that don't know these
+                    // ignore them: every field is read only when the packet is long enough).
+                    packet[HEADER + 52] = touch_downs;
+                    WriteU16(packet + HEADER + 53, down_x);
+                    WriteU16(packet + HEADER + 55, down_y);
+                    if (usb_mode) {
+                        GameShareUsb::Send(packet, sizeof(packet));
+                    } else {
+                        sendto(sock, packet, sizeof(packet), 0,
+                               reinterpret_cast<const sockaddr*>(&host), sizeof(host));
+                    }
                 }
             }
 
@@ -808,14 +880,22 @@ int main(int, char**) {
                         std::memcpy(assembly.data() + static_cast<std::size_t>(index) * CHUNK,
                                     body + 17, payload);
                         if (chunks_seen == chunk_count) {
+                            // Decoded once everything waiting has been read: of two frames
+                            // completed in one go only the newer is shown, so the older
+                            // isn't decoded for nothing while more datagrams pile up.
                             ++frames_whole;
-                            jpeg = assembly;
-                            if (DecodeJpeg(jpeg, picture)) {
-                                picture_dirty = true;
-                                last_frame_ns = now;
-                            }
+                            jpeg.swap(assembly);
+                            assembly.clear();
+                            jpeg_pending = true;
                         }
                     }
+                }
+            }
+            if (jpeg_pending) {
+                jpeg_pending = false;
+                if (DecodeJpeg(jpeg, picture)) {
+                    picture_dirty = true;
+                    last_frame_ns = now;
                 }
             }
         }

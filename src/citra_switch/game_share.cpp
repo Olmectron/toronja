@@ -79,7 +79,18 @@ struct RemoteInput {
     bool has_motion{};
     float motion[6]{}; // acceleration x y z, angular velocity x y z
     Clock::time_point when{};
+    // A touch held at least TOUCH_HOLD: a tap shorter than the gap between two reads of this
+    // state (MergeRemoteInput, once a frame) or whose datagram with the press was lost would
+    // otherwise never reach the game.
+    Clock::time_point tap_until{};
+    u16 tap_x{};
+    u16 tap_y{};
+    u8 downs{};        // the receiver's touch-downs so far (newer receivers)
+    bool downs_seen{};
 };
+
+// Long enough for a game that reads the touch screen once a frame to see the press (3 frames).
+constexpr auto TOUCH_HOLD = std::chrono::milliseconds{50};
 
 struct Shared {
     std::mutex mutex;
@@ -315,6 +326,23 @@ void HandlePacket(int sock, const u8* data, std::size_t size, const sockaddr_in&
         }
         if (s.input.has_motion) {
             std::memcpy(s.input.motion, body + 26, sizeof(s.input.motion));
+        }
+        if (s.input.touching && !before.touching) {
+            s.input.tap_until = now + TOUCH_HOLD;
+            s.input.tap_x = s.input.touch_x;
+            s.input.tap_y = s.input.touch_y;
+        }
+        // Newer receivers count their touch-downs: one counted that never arrived as a touch
+        // (lost, or begun and ended between two of the receiver's packets) is played as a tap.
+        if (body_size >= 57) {
+            const u8 downs = body[52];
+            if (s.input.downs_seen && downs != s.input.downs && !s.input.touching) {
+                s.input.tap_until = now + TOUCH_HOLD;
+                s.input.tap_x = ReadU16(body + 53);
+                s.input.tap_y = ReadU16(body + 55);
+            }
+            s.input.downs = downs;
+            s.input.downs_seen = true;
         }
         s.input.when = now;
         constexpr int MOVED = 8000;
@@ -1102,10 +1130,14 @@ void MergeRemoteInput(InputState& state) {
 
     // Touch arrives as a position on the bottom screen and is applied there directly, so
     // it works whatever this console is showing - the top screen alone, for instance.
-    if (input.touching && !state.touch_pressed) {
+    // A tap is held TOUCH_HOLD at the point it began, even once the finger is up.
+    const bool held = Clock::now() < input.tap_until;
+    if ((input.touching || held) && !state.touch_pressed) {
+        const u16 x = input.touching ? input.touch_x : input.tap_x;
+        const u16 y = input.touching ? input.touch_y : input.tap_y;
         state.touch_on_screen = true;
-        state.touch_fx = (std::min<u32>(input.touch_x, 319) + 0.5f) / 320.0f;
-        state.touch_fy = (std::min<u32>(input.touch_y, 239) + 0.5f) / 240.0f;
+        state.touch_fx = (std::min<u32>(x, 319) + 0.5f) / 320.0f;
+        state.touch_fy = (std::min<u32>(y, 239) + 0.5f) / 240.0f;
     }
 }
 
