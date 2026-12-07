@@ -57,7 +57,7 @@ using namespace SwitchFrontend::Ui;
 
 namespace {
 
-constexpr char kVersion[] = "1.1.0";
+constexpr char kVersion[] = "1.2.0";
 constexpr u16 kPort = 28302;
 constexpr u32 kMagic = 0x31585454; // "TTX1"
 constexpr char kLogPath[] = "sdmc:/switch/toronja-transfer.log";
@@ -84,6 +84,12 @@ enum Op : u8 {
     OpDelete = 4,
     OpHash = 5,
     OpMkdir = 6,
+    // 1.2.0: what an FTP client can do besides moving files (a 1.1 server hangs up on these: ask PING's version first).
+    OpRename = 7, // Body: u16 length, the new path. A file or a folder, to a place on the same card.
+    OpRmtree = 8, // A folder with everything in it, or a file. Reply: u32 entries removed.
+    OpStat = 9,   // Reply: u8 kind (0 none, 1 file, 2 folder), u64 size, u64 mtime.
+    OpCopy = 10,  // Body: u16 length, the destination. A file or a folder, copied on the card. Reply: u64 bytes.
+    OpGetAt = 11, // Body: u64 offset. As GET from that byte on (to resume a download): u64 bytes left, them, CRC-32 of them.
 };
 
 // ----------------------------------------------------------------------------------- log
@@ -842,7 +848,7 @@ bool DoPut(int fd, const std::string& path, const std::string& shown) {
 }
 
 /// Card -> PC. A thread reads the card into blocks; this one sends them.
-bool DoGet(int fd, const std::string& path, const std::string& shown, bool send_data) {
+bool DoGet(int fd, const std::string& path, const std::string& shown, bool send_data, u64 offset = 0) {
     struct stat info {};
     if (stat(path.c_str(), &info) != 0) {
         return SendStatus(fd, errno, "stat");
@@ -850,11 +856,19 @@ bool DoGet(int fd, const std::string& path, const std::string& shown, bool send_
     if (S_ISDIR(info.st_mode)) {
         return SendError(fd, "is a folder");
     }
+    if (offset > static_cast<u64>(info.st_size)) {
+        return SendError(fd, "offset past the end of the file");
+    }
     const int file = open(path.c_str(), O_RDONLY);
     if (file < 0) {
         return SendStatus(fd, errno, "open");
     }
-    const u64 size = static_cast<u64>(info.st_size);
+    if (offset > 0 && lseek(file, static_cast<off_t>(offset), SEEK_SET) < 0) {
+        const int error = errno;
+        close(file);
+        return SendStatus(fd, error, "seek");
+    }
+    const u64 size = static_cast<u64>(info.st_size) - offset;
     if (!SendStatus(fd, 0) || !SendAll(fd, &size, 8)) {
         close(file);
         return false;
@@ -936,6 +950,193 @@ bool DoDelete(int fd, const std::string& path, const std::string& shown) {
     return SendStatus(fd, 0);
 }
 
+/// A second path sent after a request's own (RENAME's and COPY's destination), as a card path.
+bool RecvPath(int fd, std::string& shown, std::string& path) {
+    u16 length = 0;
+    if (!RecvAll(fd, &length, 2) || length > 1024) {
+        return false;
+    }
+    shown.assign(length, '\0');
+    if (length > 0 && !RecvAll(fd, shown.data(), length)) {
+        return false;
+    }
+    path = CardPath(shown);
+    return true;
+}
+
+bool DoRename(int fd, const std::string& path, const std::string& shown) {
+    std::string to_shown, to;
+    if (!RecvPath(fd, to_shown, to)) {
+        return false;
+    }
+    if (to.empty() || path == "sdmc:" || to == "sdmc:") {
+        return SendError(fd, "bad path");
+    }
+    struct stat info {};
+    if (stat(to.c_str(), &info) == 0) {
+        return SendError(fd, "the destination exists");
+    }
+    MakeFolders(to, false);
+    if (rename(path.c_str(), to.c_str()) != 0) {
+        return SendStatus(fd, errno, "rename");
+    }
+    Say("RENAME %s -> %s", shown.c_str(), to_shown.c_str());
+    return SendStatus(fd, 0);
+}
+
+/// Everything under `path` and itself; false on the first that can't be removed.
+bool RemoveTree(const std::string& path, u32& count) {
+    struct stat info {};
+    if (stat(path.c_str(), &info) != 0) {
+        return false;
+    }
+    if (S_ISDIR(info.st_mode)) {
+        DIR* dir = opendir(path.c_str());
+        if (dir == nullptr) {
+            return false;
+        }
+        std::vector<std::string> names;
+        while (const dirent* entry = readdir(dir)) {
+            const std::string name = entry->d_name;
+            if (name != "." && name != "..") {
+                names.push_back(name);
+            }
+        }
+        closedir(dir);
+        for (const std::string& name : names) {
+            if (!RemoveTree(path + "/" + name, count)) {
+                return false;
+            }
+        }
+        if (rmdir(path.c_str()) != 0) {
+            return false;
+        }
+    } else if (unlink(path.c_str()) != 0) {
+        return false;
+    }
+    ++count;
+    return true;
+}
+
+bool DoRmtree(int fd, const std::string& path, const std::string& shown) {
+    if (path == "sdmc:") {
+        return SendError(fd, "not the whole card");
+    }
+    u32 count = 0;
+    if (!RemoveTree(path, count)) {
+        return SendStatus(fd, errno, "remove");
+    }
+    Say("RMTREE %s: %u entries", shown.c_str(), count);
+    return SendStatus(fd, 0) && SendAll(fd, &count, 4);
+}
+
+bool DoStat(int fd, const std::string& path) {
+    struct stat info {};
+    u8 kind = 0;
+    u64 size = 0;
+    u64 mtime = 0;
+    if (stat(path == "sdmc:" ? "sdmc:/" : path.c_str(), &info) == 0) {
+        kind = S_ISDIR(info.st_mode) ? 2 : 1;
+        size = S_ISDIR(info.st_mode) ? 0 : static_cast<u64>(info.st_size);
+        mtime = static_cast<u64>(info.st_mtime);
+    }
+    return SendStatus(fd, 0) && SendAll(fd, &kind, 1) && SendAll(fd, &size, 8) && SendAll(fd, &mtime, 8);
+}
+
+/// A file or a folder copied to `to` on the card; bytes counts what was written.
+bool CopyTree(const std::string& from, const std::string& to, std::vector<u8>& buffer, u64& bytes) {
+    struct stat info {};
+    if (stat(from.c_str(), &info) != 0) {
+        return false;
+    }
+    if (S_ISDIR(info.st_mode)) {
+        if (mkdir(to.c_str(), 0777) != 0 && errno != EEXIST) {
+            return false;
+        }
+        DIR* dir = opendir(from.c_str());
+        if (dir == nullptr) {
+            return false;
+        }
+        std::vector<std::string> names;
+        while (const dirent* entry = readdir(dir)) {
+            const std::string name = entry->d_name;
+            if (name != "." && name != "..") {
+                names.push_back(name);
+            }
+        }
+        closedir(dir);
+        for (const std::string& name : names) {
+            if (g_quit || !CopyTree(from + "/" + name, to + "/" + name, buffer, bytes)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const int in = open(from.c_str(), O_RDONLY);
+    if (in < 0) {
+        return false;
+    }
+    const int out = open(to.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (out < 0) {
+        close(in);
+        return false;
+    }
+    bool ok = true;
+    for (;;) {
+        const ssize_t got = read(in, buffer.data(), buffer.size());
+        if (got < 0) {
+            ok = false;
+            break;
+        }
+        if (got == 0) {
+            break;
+        }
+        if (!WriteAll(out, buffer.data(), static_cast<std::size_t>(got))) {
+            ok = false;
+            break;
+        }
+        bytes += static_cast<u64>(got);
+        g_current_done += static_cast<u64>(got);
+    }
+    close(in);
+    close(out);
+    if (!ok) {
+        unlink(to.c_str());
+    }
+    return ok;
+}
+
+bool DoCopy(int fd, const std::string& path, const std::string& shown) {
+    std::string to_shown, to;
+    if (!RecvPath(fd, to_shown, to)) {
+        return false;
+    }
+    if (to.empty() || path == "sdmc:" || to == "sdmc:") {
+        return SendError(fd, "bad path");
+    }
+    if (to == path || to.compare(0, path.size() + 1, path + "/") == 0) {
+        return SendError(fd, "a folder can't be copied into itself");
+    }
+    struct stat info {};
+    if (stat(to.c_str(), &info) == 0) {
+        return SendError(fd, "the destination exists");
+    }
+    MakeFolders(to, false);
+    SetCurrent("Copying", shown, 0);
+    std::vector<u8> buffer(g_block);
+    u64 bytes = 0;
+    const bool ok = CopyTree(path, to, buffer, bytes);
+    g_busy = false;
+    if (!ok) {
+        const int error = errno;
+        u32 ignored = 0;
+        RemoveTree(to, ignored);
+        return SendStatus(fd, error ? error : EIO, "copy");
+    }
+    Say("COPY %s -> %s: %llu bytes", shown.c_str(), to_shown.c_str(), static_cast<unsigned long long>(bytes));
+    return SendStatus(fd, 0) && SendAll(fd, &bytes, 8);
+}
+
 /// One client, command after command, until it hangs up.
 void Serve(int fd) {
     for (;;) {
@@ -999,6 +1200,23 @@ void Serve(int fd) {
             MakeFolders(path, true);
             ok = SendStatus(fd, 0);
             break;
+        case OpRename:
+            ok = DoRename(fd, path, shown);
+            break;
+        case OpRmtree:
+            ok = DoRmtree(fd, path, shown);
+            break;
+        case OpStat:
+            ok = DoStat(fd, path);
+            break;
+        case OpCopy:
+            ok = DoCopy(fd, path, shown);
+            break;
+        case OpGetAt: {
+            u64 offset = 0;
+            ok = RecvAll(fd, &offset, 8) && DoGet(fd, path, shown, true, offset);
+            break;
+        }
         default:
             SendError(fd, "unknown command");
             break;

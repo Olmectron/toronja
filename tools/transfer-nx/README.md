@@ -49,6 +49,14 @@ Reply: `u8 status`. 0 is success and the body follows; otherwise `u16 length` an
 | 4  | DELETE | -            | - (a file or an empty folder) |
 | 5  | HASH   | -            | `u64 size`, `u32 crc32` (read back from the card) |
 | 6  | MKDIR  | -            | - (with every folder on the way) |
+| 7  | RENAME | `u16 length`, new path | - (a file or a folder; creates the folders on the way; fails if the new path exists) |
+| 8  | RMTREE | -            | `u32 entries` removed (a folder with everything in it, or a file) |
+| 9  | STAT   | -            | `u8 kind` (0 none, 1 file, 2 folder), `u64 size`, `u64 mtime` |
+| 10 | COPY   | `u16 length`, destination | `u64 bytes` written (a file or a folder, copied on the card; fails if the destination exists) |
+| 11 | GETAT  | `u64 offset` | as GET from that byte on: `u64 bytes left`, the bytes, `u32 crc32` of them (to resume a download) |
+
+Ops 7 to 11 came with 1.2.0. An older server hangs up on an op it doesn't know, so a client
+reads the version in PING's text first.
 
 PUT creates the folders on the way, writes to `<path>.ttpart` and renames it over the target
 only when every byte arrived. The CRC-32 (zlib's) is computed on the console from the bytes
