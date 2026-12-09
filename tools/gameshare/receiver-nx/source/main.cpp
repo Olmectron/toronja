@@ -53,6 +53,8 @@ enum PacketType : u8 {
     Audio = 6,
     Status = 7,
     Amiibo = 8,
+    AmiiboWrite = 9, // host -> receiver: write the game's data to the figure it read here
+    AmiiboDone = 10, // receiver -> host: how that went
 };
 
 constexpr u32 FB_WIDTH = 1280;
@@ -554,6 +556,40 @@ int main(int, char**) {
     bool amiibo_sent = false;
     bool amiibo_refused = false;
     u64 last_amiibo_poll_ns = 0;
+    // A game on the other console saving to the Amiibo read here: the request (done once,
+    // answered every time it arrives again), then the figure is looked for and written.
+    struct AmiiboWriteJob {
+        bool pending = false;
+        bool scanning = false;
+        bool create = false;
+        u32 id = 0;
+        u32 access_id = 0;
+        u8 uid[7]{};
+        u8 data[0xD8]{};
+        std::size_t size = 0;
+        u64 since_ns = 0;
+        bool answered = false;
+        u32 answered_id = 0;
+        u8 answered_result = 0;
+    } amiibo_write;
+    const auto send_amiibo_done = [&](u32 id, u8 result) {
+        u8 out[HEADER + 5]{};
+        std::memcpy(out, MAGIC, sizeof(MAGIC));
+        out[4] = PacketType::AmiiboDone;
+        out[HEADER] = static_cast<u8>(id);
+        out[HEADER + 1] = static_cast<u8>(id >> 8);
+        out[HEADER + 2] = static_cast<u8>(id >> 16);
+        out[HEADER + 3] = static_cast<u8>(id >> 24);
+        out[HEADER + 4] = result;
+        for (int i = 0; i < 2; ++i) {
+            if (usb_mode) {
+                GameShareUsb::Send(out, sizeof(out));
+            } else if (sock >= 0) {
+                sendto(sock, out, sizeof(out), 0, reinterpret_cast<const sockaddr*>(&host),
+                       sizeof(host));
+            }
+        }
+    };
     bool touch_was_ours = false;
     // The touch screen's history, so a tap shorter than one pass of this loop is not missed
     // (a pass can wait a display frame), and the touch-downs counted for the host: with the
@@ -828,6 +864,29 @@ int main(int, char**) {
                 const u8* body = recv_buffer + HEADER;
                 if (type == PacketType::Status && size >= HEADER + 2) {
                     ui.OnStatus(body[0], size >= HEADER + 3 ? body[2] : 0);
+                } else if (type == PacketType::AmiiboWrite && size >= HEADER + 18 && host_known) {
+                    const u32 id = static_cast<u32>(body[0]) | static_cast<u32>(body[1]) << 8 |
+                                   static_cast<u32>(body[2]) << 16 |
+                                   static_cast<u32>(body[3]) << 24;
+                    const std::size_t length = ReadU16(body + 16);
+                    if (amiibo_write.answered && amiibo_write.answered_id == id) {
+                        send_amiibo_done(id, amiibo_write.answered_result); // Our answer was lost.
+                    } else if (!(amiibo_write.pending && amiibo_write.id == id) &&
+                               length <= sizeof(amiibo_write.data) &&
+                               size >= HEADER + 18 + length) {
+                        amiibo_write.pending = true;
+                        amiibo_write.scanning = false;
+                        amiibo_write.create = body[4] != 0;
+                        amiibo_write.id = id;
+                        amiibo_write.access_id =
+                            static_cast<u32>(body[5]) | static_cast<u32>(body[6]) << 8 |
+                            static_cast<u32>(body[7]) << 16 | static_cast<u32>(body[8]) << 24;
+                        std::memcpy(amiibo_write.uid, body + 9, 7);
+                        std::memset(amiibo_write.data, 0, sizeof(amiibo_write.data));
+                        std::memcpy(amiibo_write.data, body + 18, length);
+                        amiibo_write.size = length;
+                        amiibo_write.since_ns = armTicksToNs(armGetSystemTick());
+                    }
                 } else if (type == PacketType::Audio && size >= HEADER + 6 + 4) {
                     const std::size_t field = ReadU16(body + 4);
                     const bool forced = (field & 0x8000) != 0;
@@ -929,7 +988,64 @@ int main(int, char**) {
         if (host_known && !console_active && now - last_amiibo_poll_ns >= 250'000'000ULL) {
             last_amiibo_poll_ns = now;
             const bool wanted = ui.AmiiboWanted();
-            if (!wanted) {
+            if (amiibo_write.pending) {
+                // Results: 0 written, 1 that figure isn't on the reader, 2 failed, 3 the
+                // figure's data belongs to another game.
+                int result = -1;
+                std::string error;
+                if (!amiibo_write.scanning) {
+                    if (amiibo_scanning) {
+                        SwitchFrontend::ReleaseAmiibo();
+                        amiibo_scanning = false;
+                    }
+                    if (SwitchFrontend::StartAmiiboScan(error)) {
+                        amiibo_write.scanning = true;
+                        ui.Notify("The game is saving to the Amiibo: hold it against the right stick",
+                                  now, 6'000'000'000ULL);
+                    } else {
+                        result = 2;
+                    }
+                } else {
+                    SwitchFrontend::AmiiboCapture capture;
+                    if (SwitchFrontend::PollAmiiboScan(capture, error)) {
+                        if (std::memcmp(capture.uid.data(), amiibo_write.uid, 7) != 0) {
+                            result = 1;
+                            error = "a different Amiibo is on the reader";
+                        } else if (amiibo_write.create) {
+                            result = SwitchFrontend::OverwriteAmiiboApplicationArea(
+                                         amiibo_write.access_id, amiibo_write.data,
+                                         amiibo_write.size, error)
+                                         ? 0
+                                         : 2;
+                        } else {
+                            const auto written = SwitchFrontend::WriteAmiiboApplicationArea(
+                                amiibo_write.access_id, amiibo_write.data, amiibo_write.size,
+                                error);
+                            result = written == SwitchFrontend::AmiiboWriteResult::Ok ? 0
+                                     : written == SwitchFrontend::AmiiboWriteResult::NeedsOverwrite
+                                         ? 3
+                                         : 2;
+                        }
+                    } else if (!error.empty()) {
+                        result = 2;
+                    } else if (now - amiibo_write.since_ns > 6'000'000'000ULL) {
+                        result = 1; // Nobody held it to the reader in time.
+                        error = "no Amiibo on the reader";
+                    }
+                }
+                if (result >= 0) {
+                    SwitchFrontend::ReleaseAmiibo();
+                    amiibo_write.pending = false;
+                    amiibo_write.scanning = false;
+                    amiibo_write.answered = true;
+                    amiibo_write.answered_id = amiibo_write.id;
+                    amiibo_write.answered_result = static_cast<u8>(result);
+                    send_amiibo_done(amiibo_write.id, static_cast<u8>(result));
+                    ui.Notify(result == 0 ? std::string("Saved to the Amiibo")
+                                          : "Amiibo not saved: " + error,
+                              now, 4'000'000'000ULL);
+                }
+            } else if (!wanted) {
                 if (amiibo_scanning) {
                     SwitchFrontend::ReleaseAmiibo();
                     amiibo_scanning = false;
