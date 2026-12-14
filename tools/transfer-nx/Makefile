@@ -13,7 +13,7 @@ endif
 
 PLATFORM ?= switch1
 TARGET   := toronja-transfer
-VERSION  := 1.2.0
+VERSION  := 1.3.0
 OUT      := out/$(PLATFORM)
 
 ifeq ($(PLATFORM),switch2)
@@ -28,6 +28,10 @@ DEFINES  := -D__SWITCH__
 LIBDIRS  := $(PORTLIBS) $(LIBNX)
 endif
 
+# The USB drive (source/usb): usb:hs as a Switch 2 has it, so there only.
+USB_C    := $(if $(filter switch2,$(PLATFORM)),usbdev usbdisk usbms_hs ff ffunicode)
+USB_O    := $(USB_C:%=$(OUT)/usb/%.o)
+
 # The launcher's canvas and font (src/citra_switch/ui_canvas.h, FreeType) draw the screen.
 # Without FreeType, CANVAS can name nx2-flow's menu/source instead (the same canvas with a
 # baked font): make PLATFORM=switch2 CANVAS=<nx2-flow>/menu/source
@@ -38,6 +42,7 @@ LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
 CXXFLAGS := -g -O2 -Wall -ffunction-sections $(ARCH) $(DEFINES) $(INCLUDES) \
             -std=gnu++20 -fno-rtti -fno-exceptions
+CFLAGS   := -g -O2 -Wall -ffunction-sections $(ARCH) $(DEFINES) $(INCLUDES)
 LDFLAGS  := -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(OUT)/$(TARGET).map
 ifeq ($(CANVAS),../../src/citra_switch)
 LIBS     := -lfreetype -lharfbuzz -lfreetype -lpng -lbz2 -lz -lnx
@@ -56,7 +61,15 @@ $(OUT):
 $(OUT)/main.o: source/main.cpp $(CANVAS)/ui_canvas.h | $(OUT)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(OUT)/$(TARGET).elf: $(OUT)/main.o
+$(OUT)/usb/%.o: source/usb/%.c $(wildcard source/usb/*.h source/usb/fatfs/*.h) | $(OUT)
+	mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUT)/usb/%.o: source/usb/fatfs/%.c $(wildcard source/usb/fatfs/*.h) | $(OUT)
+	mkdir -p $(@D)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OUT)/$(TARGET).elf: $(OUT)/main.o $(USB_O)
 	$(CXX) $(LDFLAGS) $^ $(LIBPATHS) $(LIBS) -o $@
 
 $(OUT)/$(TARGET).nacp: | $(OUT)

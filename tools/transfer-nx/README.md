@@ -18,6 +18,12 @@ use `transferir.py` (kept with the user's LAN scripts, not in this repository) o
 `sdmc:/switch/toronja-transfer.log`. Pressing + during a transfer cancels it: the partial
 file is deleted and the PC sees the connection close.
 
+On a Switch 2 a path that starts with `/usb:/` is on the USB drive plugged into the console
+(FAT32 or exFAT, also in the dock) instead of the card: `/usb:/Games/game.nsp`. Every command
+works there. The drive is opened at the first such path and let go when the app closes (or when
+it is taken out). It is never formatted, and a file takes its place only once all of it has
+arrived. Wait for the transfer to end before you pull the drive out.
+
 Optional settings, `sdmc:/switch/toronja-transfer.ini`, one `key=value` per line:
 
 | key | default | meaning |
@@ -36,7 +42,7 @@ whole, it is written as parts, `<name>.001`, `<name>.002`, ... of 4,294,901,760 
 Little-endian. One connection carries any number of requests, one after another.
 
 Request: `"TTX1"`, `u8 op`, `u16 path length`, path (UTF-8, starts with `/`, relative to the
-card's root, no `..`).
+card's root, no `..`; since 1.3.0, on a Switch 2, `/usb:/...` is the USB drive).
 
 Reply: `u8 status`. 0 is success and the body follows; otherwise `u16 length` and a message.
 
@@ -55,6 +61,8 @@ Reply: `u8 status`. 0 is success and the body follows; otherwise `u16 length` an
 | 10 | COPY   | `u16 length`, destination | `u64 bytes` written (a file or a folder, copied on the card; fails if the destination exists) |
 | 11 | GETAT  | `u64 offset` | as GET from that byte on: `u64 bytes left`, the bytes, `u32 crc32` of them (to resume a download) |
 
+PING's sizes are the card's. RENAME stays on one drive; COPY goes from one to the other.
+
 Ops 7 to 11 came with 1.2.0. An older server hangs up on an op it doesn't know, so a client
 reads the version in PING's text first.
 
@@ -62,3 +70,10 @@ PUT creates the folders on the way, writes to `<path>.ttpart` and renames it ove
 only when every byte arrived. The CRC-32 (zlib's) is computed on the console from the bytes
 written to or read from the card. After an error in the middle of a transfer the server hangs
 up.
+
+## The USB drive's code
+
+`source/usb` is nx2-flow's reader of USB drives with writing added: `usb:hs` (`usbms_hs.c`),
+SCSI (`usbdisk.c`), [FatFs](http://elm-chan.org/fsw/ff/) (`fatfs`, its own licence beside it)
+and the C library's device `usb:` (`usbdev.c`). `test/run.sh` runs it on a PC against images of
+drives, and checks with `fsck` what it wrote.

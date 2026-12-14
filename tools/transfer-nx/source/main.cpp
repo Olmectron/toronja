@@ -53,11 +53,15 @@
 // CANVAS picks the folder.
 #include "ui_canvas.h"
 
+#if defined(__SWITCH2__)
+#include "usb/usbdev.h"
+#endif
+
 using namespace SwitchFrontend::Ui;
 
 namespace {
 
-constexpr char kVersion[] = "1.2.0";
+constexpr char kVersion[] = "1.3.0";
 constexpr u16 kPort = 28302;
 constexpr u32 kMagic = 0x31585454; // "TTX1"
 constexpr char kLogPath[] = "sdmc:/switch/toronja-transfer.log";
@@ -360,27 +364,55 @@ bool SendError(int fd, const char* text) {
 
 // ------------------------------------------------------------------------------ files
 
-/// "/switch/a.nro" as the client names it -> "sdmc:/switch/a.nro". Empty when not allowed.
-std::string CardPath(const std::string& path) {
+/// "/switch/a.nro" as the client names it -> "sdmc:/switch/a.nro", and on a Switch 2
+/// "/usb:/Games/a.nsp" (or "usb:/Games/a.nsp") -> the USB drive's. Empty when not allowed.
+std::string CardPath(std::string path) {
+    std::string device = "sdmc:";
+#if defined(__SWITCH2__)
+    for (const char* usb : {"/usb:", "usb:"}) {
+        if (path.compare(0, std::strlen(usb), usb) == 0) {
+            path.erase(0, std::strlen(usb));
+            device = "usb:";
+            if (path.empty()) {
+                path = "/";
+            }
+            break;
+        }
+    }
+#endif
     if (path.empty() || path[0] != '/' || path.find("..") != std::string::npos ||
         path.find('\\') != std::string::npos || path.find(':') != std::string::npos) {
         return {};
     }
-    std::string out = "sdmc:" + path;
-    while (out.size() > 6 && out.back() == '/') {
+    std::string out = device + path;
+    while (out.back() == '/') { // (the whole card, or drive, is "sdmc:" or "usb:")
         out.pop_back();
     }
     return out;
 }
 
+/// Whether a path from CardPath is a whole card or drive.
+bool IsRoot(const std::string& path) {
+    return path.back() == ':';
+}
+
+/// The same path with the '/' that a whole card or drive needs to be looked at.
+std::string Looked(const std::string& path) {
+    return IsRoot(path) ? path + "/" : path;
+}
+
+bool SameDevice(const std::string& a, const std::string& b) {
+    return a.compare(0, a.find(':') + 1, b, 0, b.find(':') + 1) == 0;
+}
+
 /// Creates every folder on the way to `path` (the last component too when `whole`).
 void MakeFolders(const std::string& path, bool whole) {
-    for (std::size_t i = 6; i < path.size(); ++i) { // Past "sdmc:/".
+    for (std::size_t i = path.find(':') + 2; i < path.size(); ++i) { // Past "sdmc:/".
         if (path[i] == '/') {
             mkdir(path.substr(0, i).c_str(), 0777);
         }
     }
-    if (whole) {
+    if (whole && !IsRoot(path)) {
         mkdir(path.c_str(), 0777);
     }
 }
@@ -421,7 +453,7 @@ bool DoPing(int fd) {
 }
 
 bool DoList(int fd, const std::string& path) {
-    const std::string dir_path = path == "sdmc:" ? "sdmc:/" : path;
+    const std::string dir_path = Looked(path);
     DIR* dir = opendir(dir_path.c_str());
     if (dir == nullptr) {
         return SendStatus(fd, errno, "opendir");
@@ -935,7 +967,7 @@ bool DoGet(int fd, const std::string& path, const std::string& shown, bool send_
 }
 
 bool DoDelete(int fd, const std::string& path, const std::string& shown) {
-    if (path == "sdmc:") {
+    if (IsRoot(path)) {
         return SendError(fd, "not the whole card");
     }
     struct stat info {};
@@ -969,12 +1001,15 @@ bool DoRename(int fd, const std::string& path, const std::string& shown) {
     if (!RecvPath(fd, to_shown, to)) {
         return false;
     }
-    if (to.empty() || path == "sdmc:" || to == "sdmc:") {
+    if (to.empty() || IsRoot(path) || IsRoot(to)) {
         return SendError(fd, "bad path");
     }
     struct stat info {};
     if (stat(to.c_str(), &info) == 0) {
         return SendError(fd, "the destination exists");
+    }
+    if (!SameDevice(path, to)) {
+        return SendError(fd, "that is another drive: copy it, then delete this one");
     }
     MakeFolders(to, false);
     if (rename(path.c_str(), to.c_str()) != 0) {
@@ -1019,7 +1054,7 @@ bool RemoveTree(const std::string& path, u32& count) {
 }
 
 bool DoRmtree(int fd, const std::string& path, const std::string& shown) {
-    if (path == "sdmc:") {
+    if (IsRoot(path)) {
         return SendError(fd, "not the whole card");
     }
     u32 count = 0;
@@ -1035,7 +1070,7 @@ bool DoStat(int fd, const std::string& path) {
     u8 kind = 0;
     u64 size = 0;
     u64 mtime = 0;
-    if (stat(path == "sdmc:" ? "sdmc:/" : path.c_str(), &info) == 0) {
+    if (stat(Looked(path).c_str(), &info) == 0) {
         kind = S_ISDIR(info.st_mode) ? 2 : 1;
         size = S_ISDIR(info.st_mode) ? 0 : static_cast<u64>(info.st_size);
         mtime = static_cast<u64>(info.st_mtime);
@@ -1111,7 +1146,7 @@ bool DoCopy(int fd, const std::string& path, const std::string& shown) {
     if (!RecvPath(fd, to_shown, to)) {
         return false;
     }
-    if (to.empty() || path == "sdmc:" || to == "sdmc:") {
+    if (to.empty() || IsRoot(path) || IsRoot(to)) {
         return SendError(fd, "bad path");
     }
     if (to == path || to.compare(0, path.size() + 1, path + "/") == 0) {
@@ -1179,6 +1214,17 @@ void Serve(int fd) {
             SendError(fd, "bad path");
             return; // A PUT's data may follow: hang up rather than read it as commands.
         }
+#if defined(__SWITCH2__)
+        // The drive is looked for before anything is asked of it: "no USB drive" says more than
+        // the error of whatever came first.
+        if (path.compare(0, 4, "usb:") == 0) {
+            const char* why = "";
+            if (usbdev_ready(&why) != 0) {
+                SendError(fd, why);
+                return; // (a body, or a PUT's data, may follow)
+            }
+        }
+#endif
         bool ok = false;
         switch (op) {
         case OpList:
@@ -1454,6 +1500,9 @@ int main(int, char**) {
     Log("Toronja Transfer %s starting", kVersion);
     ReadTuning();
     StartSockets();
+#if defined(__SWITCH2__)
+    usbdev_start([](const char* line) { Log("%s", line); });
+#endif
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -1537,6 +1586,9 @@ int main(int, char**) {
         shutdown(fd, SHUT_RDWR);
     }
     server.join();
+#if defined(__SWITCH2__)
+    usbdev_stop(); // (other programs can have the drive now)
+#endif
     Log("Closing");
     if (have_fb) {
         framebufferClose(&fb);
