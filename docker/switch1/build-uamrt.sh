@@ -56,7 +56,15 @@ ls -la externals/libnx-dlink/lib/libdlink.a
 
 echo ">>> uamrt.dnro ..."
 cd externals/libuamrt
+# Newer cargo no longer leaves the std rlibs in target/<target>/release/deps, where the script
+# copies them from: take them from wherever the target's build put them.
+if grep -q 'release/deps/"\*\.rlib' cross/rust/build-std-sysroot.sh; then
+  perl -0pi -e 's{cp "\$work/target/\$tgt/release/deps/"\*\.rlib "\$work/target/\$tgt/release/deps/"\*\.rmeta \\\r?\n\s*"\$sysroot/lib/rustlib/\$tgt/lib/"}{find "\$work/target" -path "*/\$tgt/*" \\( -name "*.rlib" -o -name "*.rmeta" \\) -exec cp -t "\$sysroot/lib/rustlib/\$tgt/lib/" {} +}' \
+    cross/rust/build-std-sysroot.sh
+  grep -q 'exec cp -t' cross/rust/build-std-sysroot.sh
+fi
 cross/rust/build-std-sysroot.sh
+ls "cross/rust/sysroot/lib/rustlib/aarch64-switch-horizon/lib/" | head
 rm -rf build-dnro
 meson setup build-dnro --cross-file cross/switch-dnro.cross -Druntime=true -Ddnro=true \
   -Ddlink_dir=/src/externals/libnx-dlink
