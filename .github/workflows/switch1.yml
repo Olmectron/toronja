@@ -100,6 +100,39 @@ jobs:
           path: /tmp/toolchain-image.tar
           key: toolchain-image-${{ hashFiles('docker/switch2/Dockerfile') }}
 
+      # libuamrt, deko3d's runtime shader compiler (Mesa's NAK, as dekopon uses), and libnx-dlink,
+      # which loads it. Building it fetches and builds Mesa, so the result is kept in the cache,
+      # keyed by the script that pins both commits.
+      - name: Restore the libuamrt module
+        id: uamrt
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/uamrt.tar
+          key: uamrt-v1-${{ hashFiles('docker/switch1/build-uamrt.sh') }}
+
+      - name: Build the libuamrt module
+        if: steps.uamrt.outputs.cache-hit != 'true'
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src" dekopon-switch2 docker/switch1/build-uamrt.sh
+          sudo tar -cf /tmp/uamrt.tar \
+            externals/libuamrt/include externals/libuamrt/dnro \
+            externals/libuamrt/build-dnro/source/uamrt.dnro \
+            externals/libuamrt/build-dnro/source/uamrt_dnro_imports.c \
+            externals/libnx-dlink/include externals/libnx-dlink/lib/libdlink.a
+          sudo chmod a+r /tmp/uamrt.tar
+          ls -la /tmp/uamrt.tar externals/libuamrt/build-dnro/source/uamrt.dnro
+
+      - name: Keep the libuamrt module
+        if: steps.uamrt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/uamrt.tar
+          key: uamrt-v1-${{ hashFiles('docker/switch1/build-uamrt.sh') }}
+
+      - name: Unpack the libuamrt module
+        if: steps.uamrt.outputs.cache-hit == 'true'
+        run: tar -xf /tmp/uamrt.tar
+
       - name: Restore ccache
         uses: actions/cache/restore@v4
         with:
@@ -139,4 +172,5 @@ jobs:
           path: |
             build/switch1/src/citra_switch/toronja.nro
             build/switch1/src/citra_switch/toronja-game-entry.nro
+            externals/libuamrt/build-dnro/source/uamrt.dnro
           if-no-files-found: error

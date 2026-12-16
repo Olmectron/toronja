@@ -7,7 +7,8 @@
 #   docker run --rm -it -v "$PWD:/src" dekopon-switch2 docker/switch1/build.sh
 #
 # Needs the NXVK driver archives under externals/nxvk/switch/build/cross (see
-# .github/workflows/switch1.yml for how CI gets them, or the NXVK repository's README).
+# .github/workflows/switch1.yml for how CI gets them, or the NXVK repository's README), and the
+# libuamrt shader compiler, which build-uamrt.sh builds here when it is missing.
 # deko3d is the default renderer of this build; Vulkan (NXVK) and software stay in the same NRO.
 set -euo pipefail
 
@@ -30,19 +31,12 @@ for patch in docker/switch2/patches/dynarmic-*.patch; do
   fi
 done
 
-# deko3d (the default renderer here) compiles its shaders with uam, built into the NRO from source:
-# devkitPro/uam v1.1.0, the version devkitPro ships as a tool. Its build makes its parsers with
-# bison and flex.
-UAM_COMMIT=5a5afc2bae8b55409ab36ba45be63fcb73f68993
-if [ ! -f externals/uam/source/compiler_iface.cpp ]; then
-  echo ">>> Fetching uam ..."
-  rm -rf externals/uam
-  git clone -q https://github.com/devkitPro/uam.git externals/uam
-  git -C externals/uam checkout -q "$UAM_COMMIT"
-fi
-if ! command -v bison >/dev/null 2>&1 || ! command -v flex >/dev/null 2>&1; then
-  echo ">>> Installing bison and flex ..."
-  apt-get update -qq && apt-get install -y -qq --no-install-recommends bison flex >/dev/null
+# deko3d (the default renderer here) compiles its shaders at run time with libuamrt, the compiler
+# dekopon uses, loaded from uamrt.dnro (packed into the NRO's romfs). docker/switch1/build-uamrt.sh
+# builds it, and CI keeps it cached.
+if [ ! -f externals/libuamrt/build-dnro/source/uamrt.dnro ] ||
+   [ ! -f externals/libnx-dlink/lib/libdlink.a ]; then
+  bash docker/switch1/build-uamrt.sh
 fi
 # mesa's tables are generated with python's mako.
 if ! python3 -c 'import mako' >/dev/null 2>&1; then

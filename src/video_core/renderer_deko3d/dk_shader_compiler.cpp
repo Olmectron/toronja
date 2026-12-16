@@ -2,6 +2,7 @@
 // Copyright(c) 2026: PalindromicBreadLoaf(palindromicbreadloaf@tuta.com)
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <dirent.h>
@@ -149,7 +150,7 @@ std::optional<std::vector<u8>> CompileShader(Stage stage, std::string_view sourc
 
     const bool have_log = log != nullptr && log[0] != '\0';
     if (!dksh) {
-        LOG_ERROR(Render, DEKO3D_NAME ": uam rejected '{}':\n{}", name,
+        LOG_ERROR(Render, DEKO3D_NAME ": could not compile '{}':\n{}", name,
                   have_log ? log : "(no diagnostics)");
         std::free(log);
         // Left for tools/hybrid/dk_shaders.py, which builds it with the PC's uam for next time.
@@ -161,7 +162,7 @@ std::optional<std::vector<u8>> CompileShader(Stage stage, std::string_view sourc
     }
 
     if (have_log) {
-        LOG_WARNING(Render, DEKO3D_NAME ": uam warnings for '{}':\n{}", name, log);
+        LOG_WARNING(Render, DEKO3D_NAME ": compiler warnings for '{}':\n{}", name, log);
     }
     std::free(log);
 
@@ -169,6 +170,20 @@ std::optional<std::vector<u8>> CompileShader(Stage stage, std::string_view sourc
                         std::chrono::steady_clock::now() - start)
                         .count();
     LOG_DEBUG(Render, DEKO3D_NAME ": compiled '{}' to {} bytes of DKSH in {} ms", name, dksh_size, ms);
+    {
+        // How long compiling takes on the console, every 25 shaders.
+        static u32 count = 0;
+        static s64 total_ms = 0;
+        static s64 slowest_ms = 0;
+        std::lock_guard guard(s_compile_mutex);
+        ++count;
+        total_ms += ms;
+        slowest_ms = std::max<s64>(slowest_ms, ms);
+        if (count % 25 == 0) {
+            LOG_INFO(Render, DEKO3D_NAME ": {} shaders compiled, {} ms each on average, slowest {} ms",
+                     count, total_ms / count, slowest_ms);
+        }
+    }
 
     const auto* bytes = static_cast<const u8*>(dksh);
     std::vector<u8> blob(bytes, bytes + dksh_size);

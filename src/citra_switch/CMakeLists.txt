@@ -224,6 +224,19 @@ if (ENABLE_DEKO3D)
     dk_add_shader(overlay_vsh vert)
     dk_add_shader(overlay_fsh frag)
 
+    # The runtime shader compiler (libuamrt) travels in the romfs, so nothing extra goes on the SD
+    # (spirv_bridge.cpp loads it from romfs:/lib/ first).
+    if (NOT OUNCE AND UAMRT_DNRO)
+        add_custom_command(
+            OUTPUT "${DK_ROMFS_DIR}/lib/uamrt.dnro"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${UAMRT_DNRO}" "${DK_ROMFS_DIR}/lib/uamrt.dnro"
+            DEPENDS "${UAMRT_DNRO}"
+            COMMENT "romfs: lib/uamrt.dnro"
+            VERBATIM
+        )
+        list(APPEND DK_DKSH_FILES "${DK_ROMFS_DIR}/lib/uamrt.dnro")
+    endif()
+
     add_custom_target(dekopon_shaders DEPENDS ${DK_DKSH_FILES})
     dkp_add_asset_target(dekopon_romfs "${DK_ROMFS_DIR}")
     add_dependencies(dekopon_romfs dekopon_shaders)

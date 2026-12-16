@@ -66,3 +66,5 @@ GIT-TAG
 verify/
 # uam (deko3d shader compiler), cloned by docker/switch1/build.sh
 /externals/uam/
+/externals/libuamrt/
+/externals/libnx-dlink/

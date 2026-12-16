@@ -26,7 +26,7 @@ enum class Stage {
 // the .glsl a run leaves for the shaders uam couldn't build). Empty: no disk cache.
 void SetDiskCache(const std::string& directory);
 
-// Runs complete GLSL through uam and returns the resulting DKSH blob (or the disk cache's).
+// Runs complete GLSL through the shader compiler and returns the resulting DKSH blob (or the disk cache's).
 [[nodiscard]] std::optional<std::vector<u8>> CompileShader(Stage stage, std::string_view source,
                                                            std::string_view name);
 

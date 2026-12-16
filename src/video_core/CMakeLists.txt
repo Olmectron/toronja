@@ -262,8 +262,6 @@ if (ENABLE_DEKO3D)
         renderer_deko3d/renderer_deko3d.cpp
         renderer_deko3d/renderer_deko3d.h
         renderer_deko3d/uam_bridge.h
-        renderer_deko3d/uam_heap.cpp
-        renderer_deko3d/uam_heap.h
     )
     set_source_files_properties(renderer_deko3d/dk_display_switch.cpp PROPERTIES
         SKIP_PRECOMPILE_HEADERS ON)
@@ -276,16 +274,17 @@ if (ENABLE_DEKO3D)
     endif()
     target_link_libraries(video_core PRIVATE deko3d)
 
-    # Runtime GLSL->DKSH shader compiler.
+    # Runtime shader compiler: GLSL to SPIR-V with glslang, then SPIR-V to DKSH with libuam2rt on
+    # Switch 2 or libuamrt (uamrt.dnro, the one dekopon uses) on Switch 1.
+    target_sources(video_core PRIVATE renderer_deko3d/spirv_bridge.cpp)
     if (OUNCE)
         include(Uam2rt)
-        target_sources(video_core PRIVATE renderer_deko3d/uam2_bridge.cpp)
-        target_link_libraries(video_core PRIVATE deko3d uam2rt glslang SPIRV
-                              glslang-default-resource-limits)
+        target_link_libraries(video_core PRIVATE uam2rt)
     else()
-        include(Uam)
-        target_link_libraries(video_core PRIVATE uam)
+        include(Uamrt)
+        target_link_libraries(video_core PRIVATE uamrt_dnro)
     endif()
+    target_link_libraries(video_core PRIVATE deko3d glslang SPIRV glslang-default-resource-limits)
 
     if (ENABLE_LSFG)
         target_sources(video_core PRIVATE

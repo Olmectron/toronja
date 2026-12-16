@@ -10,13 +10,20 @@
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
+#ifdef __SWITCH2__
 #include <uam2rt.h>
+#else
+#include <dlink/dlink.h>
+#include <uamrt.h>
+#include <uamrt_dnro.h>
+#endif
 
+#include "common/logging/log.h"
 #include "video_core/renderer_deko3d/uam_bridge.h"
 
 namespace {
 
-// uam2rt only takes SPIR-V
+// libuam2rt and libuamrt only take SPIR-V
 constexpr char Preamble[] = "#define gl_VertexID gl_VertexIndex\n"
                             "#define gl_InstanceID gl_InstanceIndex\n";
 
@@ -37,8 +44,29 @@ EShLanguage ToGlslangStage(int stage) {
     }
 }
 
+bool InitializeBackend() {
+#ifdef __SWITCH2__
+    return uam2rt_init();
+#else
+    // uamrt.dnro travels inside the NRO's romfs, built with the import table linked here, so that
+    // copy comes first; sdmc:/lib/ (where dekopon and hpak keep theirs) is the fallback.
+    static const char* const search_paths[] = {"romfs:/lib/", "sdmc:/lib/"};
+    dlink_set_search_paths(search_paths, 2);
+    if (uamrt_dnro_load(nullptr) != 0) {
+        LOG_CRITICAL(Render, "uamrt.dnro could not be loaded from romfs:/lib/ or sdmc:/lib/");
+        return false;
+    }
+    if (!uamrt_init()) {
+        LOG_CRITICAL(Render, "uamrt_init failed");
+        return false;
+    }
+    LOG_INFO(Render, "deko3d shader compiler: libuamrt (uamrt.dnro)");
+    return true;
+#endif
+}
+
 bool EnsureInitialized() {
-    static const bool initialized = glslang::InitializeProcess() && uam2rt_init();
+    static const bool initialized = glslang::InitializeProcess() && InitializeBackend();
     return initialized;
 }
 
@@ -50,6 +78,16 @@ char* DupLog(const std::string& text) {
     return log;
 }
 
+#ifndef __SWITCH2__
+uint32_t ScratchPerWarp(const void* dksh) {
+    const auto* bytes = static_cast<const char*>(dksh);
+    uint32_t program_offset, scratch;
+    std::memcpy(&program_offset, bytes + 16, sizeof(program_offset));
+    std::memcpy(&scratch, bytes + program_offset + 20, sizeof(scratch));
+    return scratch;
+}
+#endif
+
 } // namespace
 
 void* UamCompileGlsl(const char* glsl, int stage, size_t* out_size, char** out_log) {
@@ -57,7 +95,7 @@ void* UamCompileGlsl(const char* glsl, int stage, size_t* out_size, char** out_l
     *out_log = nullptr;
 
     if (!EnsureInitialized()) {
-        *out_log = DupLog("glslang or uam2rt failed to initialise");
+        *out_log = DupLog("the shader compiler failed to initialise");
         return nullptr;
     }
 
@@ -90,8 +128,20 @@ void* UamCompileGlsl(const char* glsl, int stage, size_t* out_size, char** out_l
     options.optimizeSize = true;
     glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &options);
 
+#ifdef __SWITCH2__
     void* const dksh =
         uam2rt_compile_spirv(spirv.data(), spirv.size(), static_cast<Uam2rtStage>(stage), "main",
                              nullptr, 0, out_size, out_log);
+#else
+    void* dksh =
+        uamrt_compile_spirv(spirv.data(), spirv.size(), static_cast<UamrtStage>(stage), "main",
+                            nullptr, 0, out_size, out_log);
+    if (dksh && ScratchPerWarp(dksh) > UamMaxPerWarpScratch) {
+        std::free(*out_log);
+        *out_log = DupLog("shader needs more scratch per warp than the queue provides");
+        std::free(dksh);
+        dksh = nullptr;
+    }
+#endif
     return dksh;
 }

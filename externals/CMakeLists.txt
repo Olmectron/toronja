@@ -494,8 +494,8 @@ if (ENABLE_OPENGL)
     add_subdirectory(glad EXCLUDE_FROM_ALL)
 endif()
 
-# Vulkan dependencies
-if (ENABLE_VULKAN OR OUNCE)
+# Vulkan dependencies. glslang is also the first half of the deko3d runtime shader compiler.
+if (ENABLE_VULKAN OR OUNCE OR ENABLE_DEKO3D)
     # spirv-headers
     if(USE_SYSTEM_SPIRV_HEADERS)
         find_package(SPIRV-Headers REQUIRED)
