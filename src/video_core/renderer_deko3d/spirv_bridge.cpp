@@ -13,9 +13,11 @@
 #ifdef __SWITCH2__
 #include <uam2rt.h>
 #else
-#include <dlink/dlink.h>
 #include <uamrt.h>
 #include <uamrt_dnro.h>
+// From <dlink/dlink.h>, which can't be included here: it brings <switch.h>, whose u128 clashes
+// with common_types.h.
+extern "C" void dlink_set_search_paths(const char* const* paths, size_t count);
 #endif
 
 #include "common/logging/log.h"
