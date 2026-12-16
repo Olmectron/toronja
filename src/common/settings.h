@@ -605,6 +605,9 @@ struct Values {
 #else
     SwitchableSetting<bool> async_shader_compilation{false, Keys::async_shader_compilation};
 #endif
+    // deko3d: compile vertex shaders inline (no brief z-fighting while one builds) rather than in
+    // the background (no freeze for each new one).
+    SwitchableSetting<bool> deko3d_sync_vertex_shaders{false, Keys::deko3d_sync_vertex_shaders};
     SwitchableSetting<bool> async_presentation{true, Keys::async_presentation};
     SwitchableSetting<bool> use_hw_shader{true, Keys::use_hw_shader};
     SwitchableSetting<bool> use_disk_shader_cache{true, Keys::use_disk_shader_cache};

@@ -1084,6 +1084,12 @@ void BuildGraphics(std::vector<SettingEntry>& out) {
                  "Builds shaders on spare cores while the game keeps running. Cuts hitching; objects "
                  "can show up a moment late the first time."},
                 v.async_shader_compilation);
+    t << Toggle({"Build Vertex Shaders at Once (deko3d)",
+                 "With async compilation on. On: each new vertex shader is built before the "
+                 "frame goes on, so nothing flickers, but the game freezes for every new one. "
+                 "Off: they build in the background; an object can flicker for a moment the "
+                 "first time."},
+                v.deko3d_sync_vertex_shaders);
     // A new id: the old one ("precompile_shaders") was saved as on for everyone, and the
     // default is now off on Switch 2.
     t << LocalBool("wait_for_shaders",
