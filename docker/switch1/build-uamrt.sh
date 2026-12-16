@@ -36,6 +36,10 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 rustup component add rust-src >/dev/null
 rustc -V
+# Mesa NAK makes its bindings with bindgen and its headers with cbindgen.
+if ! command -v cbindgen >/dev/null 2>&1; then
+  cargo install -q --locked cbindgen
+fi
 if ! command -v bindgen >/dev/null 2>&1; then
   cargo install -q --locked bindgen-cli
 fi
