@@ -907,6 +907,12 @@ int main(int, char**) {
                         ui.QueueHostState(); // a host just appeared: tell it how we are set up
                         host.sin_addr = from.sin_addr;
                         host_known = true;
+                        // It has only just answered: its silence is counted from now. Counted from
+                        // the last picture, a host that had sent none for five seconds (a game
+                        // loading, its HOME menu) was forgotten again on this same pass, before a
+                        // picture could arrive, and from then on neither pictures nor buttons went
+                        // through until this app was closed.
+                        last_frame_ns = now;
                         if (console_active) {
                             Say("\nHost found at %s\n", inet_ntoa(from.sin_addr));
                             Present();

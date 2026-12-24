@@ -226,6 +226,11 @@ public:
             hello_due = true;
             dirty = true;
         }
+        const bool now_wide = (flags & 32) != 0;
+        if (now_wide != wide) {
+            wide = now_wide;
+            dirty = true;
+        }
         host_allows_audio = (flags & 8) != 0;
         amiibo_wanted = (flags & 1) != 0;
         if (game_fps != fps) {
@@ -772,7 +777,8 @@ private:
         if (picture_w == 640 && picture_h == 480) {
             // The companion screen takes the whole display; touches on it go back as
             // bottom-screen touches do.
-            bottom = Fit(all, 640, 480);
+            // (A host with one television picture sends it this way too, squeezed when it is 16:9.)
+            bottom = wide ? all : Fit(all, 640, 480);
             has_bottom = true;
             return;
         }
@@ -830,6 +836,7 @@ private:
     std::vector<Command> commands;
     bool hello_due = false;
     bool lobby = false;
+    bool wide = false;
     bool dirty = true;
     bool open = false;
     bool quit = false;

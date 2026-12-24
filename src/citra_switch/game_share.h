@@ -43,7 +43,8 @@ struct InputState;
 //                                 (a banner's jingle in the library)
 //   7 STATUS  host -> receiver   u8 flags (1 game wants an Amiibo, 2 sound is being sent,
 //                                 4 host FPS counter on, 8 host allows sound, 16 no game is
-//                                 running: the library is on screen), u8 host screen,
+//                                 running: the library is on screen, 32 the companion picture
+//                                 is 16:9, to be drawn as wide), u8 host screen,
 //                                 u8 the game's frames per second
 //   8 AMIIBO  receiver -> host   libnx NfpData (0x298), UID (7), u16 character, u8 variant,
 //                                 u8 type, u16 model, u8 series
